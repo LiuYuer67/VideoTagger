@@ -4,9 +4,12 @@ import { RefreshCw, TriangleAlert } from 'lucide-react'
 import { VideoSelection } from './pages/VideoSelection'
 import { TaggingWorkspace } from './pages/TaggingWorkspace'
 import { ToastHost } from './components/ui/ToastHost'
+import { Wordmark } from './components/ui/Logo'
 import { useProjectStore } from './stores/projectStore'
+import { useAppMode } from './stores/appModeStore'
 import { toast } from './stores/toastStore'
-import { api } from './services/api'
+import { detectMode } from './services/mode'
+import { backend } from './services/backend'
 import { Button } from './components/ui/Button'
 import { mergeUniqueTags } from './utils/tags'
 
@@ -50,17 +53,41 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { failed: bool
   }
 }
 
+function BootSplash() {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-5 bg-ink-950">
+      <Wordmark />
+      <span className="flex items-center gap-2 text-[10.5px] text-zinc-600">
+        <span className="h-3 w-3 animate-spin rounded-full border border-ink-600 border-t-accent" />
+        Starting VideoTagger...
+      </span>
+    </div>
+  )
+}
+
 export default function App() {
+  const mode = useAppMode((state) => state.mode)
+  const setMode = useAppMode((state) => state.setMode)
   const hasProject = useProjectStore((state) => Boolean(state.project))
   const setGlobalTags = useProjectStore((state) => state.setGlobalTags)
 
   useEffect(() => {
-    api
+    let cancelled = false
+    void detectMode().then((next) => {
+      if (!cancelled) setMode(next)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [setMode])
+
+  useEffect(() => {
+    // Wait for the probe: the dictionary lives on the backend or in this tab.
+    if (mode === 'unknown') return
+    backend
       .getTags()
       .then(({ tags }) =>
-        setGlobalTags(
-          mergeUniqueTags(useProjectStore.getState().globalTags, tags),
-        ),
+        setGlobalTags(mergeUniqueTags(useProjectStore.getState().globalTags, tags)),
       )
       .catch(() => {
         toast.warning(
@@ -68,7 +95,9 @@ export default function App() {
           'You can still tag, but previous tags will not be suggested this session.',
         )
       })
-  }, [setGlobalTags])
+  }, [mode, setGlobalTags])
+
+  if (mode === 'unknown') return <BootSplash />
 
   return (
     <AppErrorBoundary>

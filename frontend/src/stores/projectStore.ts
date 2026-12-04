@@ -61,6 +61,7 @@ interface ProjectStore {
   setPendingDraft: (draft: DraftSnapshot | null) => void
   applyDraft: (draft: DraftSnapshot) => void
   updateVideoMetadata: (metadata: Partial<VideoInfo>) => void
+  setVideoFps: (fps: number) => void
   markDirty: () => void
   setUseLastTags: (enabled: boolean) => void
 }
@@ -455,6 +456,33 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
   },
 
   markDirty: () => set({ dirty: true }),
+
+  /**
+   * Correcting the frame rate (only exposed when a browser had to guess it)
+   * rewrites frame indices from each annotation's timestamp so existing regions
+   * stay on the frames the user drew them on.
+   */
+  setVideoFps: (fps) => {
+    const state = get()
+    if (!state.project || !state.video) return
+    const nextFps = Math.min(240, Math.max(1, fps))
+    if (!Number.isFinite(nextFps)) return
+    if (Math.abs(nextFps - state.project.video.fps) < 0.0005) return
+    const maxFrame = Math.max(0, Math.ceil(state.project.video.duration * nextFps))
+    const next: Project = {
+      ...state.project,
+      video: { ...state.project.video, fps: nextFps },
+      annotations: state.project.annotations.map((annotation) => ({
+        ...annotation,
+        frame_index: clamp(Math.round(annotation.timestamp * nextFps), 0, maxFrame),
+      })),
+    }
+    const currentFrame = clamp(Math.round(state.currentTime * nextFps), 0, maxFrame)
+    set({
+      video: { ...state.video, fps: nextFps },
+      ...withProject(state, next, { currentFrame }),
+    } as ProjectStore)
+  },
 
   setUseLastTags: (enabled) => {
     try {

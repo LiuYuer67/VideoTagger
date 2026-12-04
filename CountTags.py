@@ -3,7 +3,7 @@ import os
 from collections import Counter
 
 # Folder relative to the location of this script
-FOLDER = "./data/exports/hakos"
+FOLDER = "./data/exports/NAME"
 
 tag_counts = Counter()
 

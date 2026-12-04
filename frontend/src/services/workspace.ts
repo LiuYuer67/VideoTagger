@@ -1,6 +1,6 @@
 import { readDraft, setLastProject } from './drafts'
 import { useProjectStore } from '../stores/projectStore'
-import { api } from './api'
+import { backend } from './backend'
 import type { DraftSnapshot, Project, VideoInfo, VideoRef } from '../types'
 import { mergeUniqueTags } from '../utils/tags'
 
@@ -40,7 +40,7 @@ function registerProjectTags(project: Project): void {
   const missing = projectTags.filter((tag) => !known.has(tag.toLocaleLowerCase()))
   if (!missing.length) return
   state.setGlobalTags(mergeUniqueTags(state.globalTags, missing))
-  api
+  backend
     .addTags(missing)
     .then(({ tags: saved }) => useProjectStore.getState().setGlobalTags(saved))
     .catch(() => {

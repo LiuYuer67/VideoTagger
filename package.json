@@ -8,7 +8,10 @@
     "dev": "node scripts/dev.mjs",
     "build": "npm --prefix frontend run build",
     "typecheck": "npm --prefix frontend run typecheck",
-    "start": "node scripts/start.mjs"
+    "start": "node scripts/start.mjs",
+    "tagboard": "node tagboard/server.mjs",
+    "build:pages": "node scripts/build-pages.mjs",
+    "preview:pages": "node scripts/serve-pages.mjs"
   },
   "engines": {
     "node": ">=18"

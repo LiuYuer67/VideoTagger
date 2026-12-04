@@ -156,10 +156,6 @@ export async function watchJob<T>(
   throw new ApiError('The operation timed out.', 'JOB_TIMEOUT')
 }
 
-export function streamUrl(videoId: string): string {
-  return `/api/videos/${videoId}/stream`
-}
-
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message
   if (error instanceof Error) return error.message

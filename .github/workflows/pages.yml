@@ -1,0 +1,86 @@
+# Builds the browser-only (degraded) builds of VideoTagger and Tagboard and
+# publishes them to GitHub Pages:
+#
+#   https://<user>.github.io/<repo>/            VideoTagger
+#   https://<user>.github.io/<repo>/tagboard/   Tagboard
+#
+# Both pages detect the missing backend at runtime and switch to their local-file
+# mode, so the same commit still runs normally with `npm run dev`.
+#
+# Important: Settings -> Pages -> Build and deployment -> Source must be
+# "GitHub Actions". With "Deploy from a branch" GitHub publishes the repository
+# itself through Jekyll, which renders README.md as the index page and ignores
+# this workflow's artifact.
+name: Deploy static site to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Build the static site
+        run: node scripts/build-pages.mjs
+
+      # Fail the job instead of publishing the repository or a half-built site.
+      # This step's output is the quickest way to confirm what actually ships.
+      - name: Verify the artifact
+        run: |
+          set -eu
+          test -f _site/index.html || { echo "::error::_site/index.html is missing"; exit 1; }
+          test -d _site/assets || { echo "::error::_site/assets is missing"; exit 1; }
+          test -d _site/tagboard || { echo "::error::_site/tagboard is missing"; exit 1; }
+          grep -q 'id="root"' _site/index.html || {
+            echo "::error::_site/index.html is not the VideoTagger app"
+            exit 1
+          }
+          if [ -f _site/README.md ]; then
+            echo "::error::_site contains the repository, not the built site"
+            exit 1
+          fi
+          echo "Publishing:"
+          find _site -maxdepth 1 -mindepth 1 | sort
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

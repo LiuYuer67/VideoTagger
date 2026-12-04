@@ -4,9 +4,11 @@ import {
   Clock3,
   Download,
   FileJson,
+  FileVideo,
   Film,
   FolderOpen,
   HardDrive,
+  Link2,
   Loader2,
   Tags,
   Upload,
@@ -14,9 +16,13 @@ import {
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 import { ProgressBar } from '../ui/ProgressBar'
-import { api, errorMessage, watchJob } from '../../services/api'
+import { errorMessage, watchJob } from '../../services/api'
+import { backend } from '../../services/backend'
+import { withVideo } from '../../services/browser/projects'
+import { loadFile as loadLocalVideo, loadUrl as loadLocalVideoUrl } from '../../services/browser/videoSession'
 import { videoRefFromInfo } from '../../services/workspace'
 import { toast } from '../../stores/toastStore'
+import { useAppMode } from '../../stores/appModeStore'
 import { useProjectStore } from '../../stores/projectStore'
 import type {
   Job,
@@ -37,6 +43,16 @@ interface ProjectBrowserModalProps {
   onOpenProject: (project: Project, video: VideoInfo) => void
 }
 
+function isHttpUrl(value: string | undefined): boolean {
+  if (!value) return false
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 export function ProjectBrowserModal({
   open,
   onClose,
@@ -44,6 +60,7 @@ export function ProjectBrowserModal({
   dirty,
   onOpenProject,
 }: ProjectBrowserModalProps) {
+  const degraded = useAppMode((state) => state.mode === 'browser')
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -53,6 +70,7 @@ export function ProjectBrowserModal({
     null,
   )
   const importRef = useRef<HTMLInputElement>(null)
+  const videoRef = useRef<HTMLInputElement>(null)
   const controllerRef = useRef<AbortController | null>(null)
   const busy = Boolean(busyId) || Boolean(jobProgress)
 
@@ -60,7 +78,7 @@ export function ProjectBrowserModal({
     setLoading(true)
     setError(null)
     try {
-      setProjects(await api.listProjects())
+      setProjects(await backend.listProjects())
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -93,7 +111,7 @@ export function ProjectBrowserModal({
       return
     }
     try {
-      const video = await api.getVideo(envelope.project.video.video_id)
+      const video = await backend.getVideo(envelope.project.video.video_id)
       onOpenProject(envelope.project, video)
       onClose()
     } catch (caught) {
@@ -113,7 +131,7 @@ export function ProjectBrowserModal({
     setError(null)
     setMissing(null)
     try {
-      const envelope = await api.getProject(summary.project_id)
+      const envelope = await backend.getProject(summary.project_id)
       await openEnvelope(envelope)
     } catch (caught) {
       setError(errorMessage(caught))
@@ -122,15 +140,86 @@ export function ProjectBrowserModal({
     }
   }
 
+  /* ------------------------------------------------------- restoring a video */
+
+  const applyPickedFile = async (file: File) => {
+    if (!missing || busy) return
+    setError(null)
+    setJobProgress({ progress: 0, message: 'Reading the video file...' })
+    try {
+      const video = await loadLocalVideo(file, (progress, _phase, message) =>
+        setJobProgress({ progress, message }),
+      )
+
+      if (degraded) {
+        const { project: updated, videoChanged } = withVideo(missing, videoRefFromInfo(video))
+        onOpenProject(updated, video)
+        onClose()
+        if (videoChanged) {
+          useProjectStore.getState().markDirty()
+          toast.info('Video attached', 'Save the project to remember this video reference.')
+        }
+        return
+      }
+
+      // Server mode: the file picker is not used, but keep the same shape.
+      const videoChanged = missing.video.video_id !== video.video_id
+      const updatedProject: Project = {
+        ...missing,
+        video: videoRefFromInfo(video),
+      }
+      onOpenProject(updatedProject, video)
+      onClose()
+      if (videoChanged) {
+        useProjectStore.getState().markDirty()
+        toast.info(
+          'Video restored',
+          'Save the project to update its cached video reference.',
+        )
+      }
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setJobProgress(null)
+    }
+  }
+
+  /** Attach a link-loaded clip to the project that is asking for a video. */
+  const applyUrl = async (rawUrl: string) => {
+    if (!missing || busy) return
+    setError(null)
+    setJobProgress({ progress: 0, message: 'Connecting to the video...' })
+    try {
+      const video = await loadLocalVideoUrl(rawUrl, (progress, _phase, message) =>
+        setJobProgress({ progress, message }),
+      )
+      const { project: updated, videoChanged } = withVideo(missing, videoRefFromInfo(video))
+      onOpenProject(updated, video)
+      onClose()
+      if (videoChanged) {
+        useProjectStore.getState().markDirty()
+        toast.info('Video attached', 'Save the project to remember this video reference.')
+      }
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setJobProgress(null)
+    }
+  }
+
   const handleDownloadMissing = async () => {
     if (!missing || busy) return
+    if (degraded) {
+      videoRef.current?.click()
+      return
+    }
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
     setError(null)
-    setJobProgress({ progress: 0, message: 'Preparing video…' })
+    setJobProgress({ progress: 0, message: 'Preparing video...' })
     try {
-      const started = await api.startVideoLoad(missing.video.source_url)
+      const started = await backend.startVideoLoad(missing.video.source_url)
       const job = await watchJob<VideoLoadResult>(
         'video',
         started.job_id,
@@ -168,8 +257,8 @@ export function ProjectBrowserModal({
     setError(null)
     try {
       const data = JSON.parse(await file.text()) as Project
-      const saved = await api.importProject(data)
-      const envelope = await api.getProject(saved.project_id)
+      const saved = await backend.importProject(data)
+      const envelope = await backend.getProject(saved.project_id)
       await refresh()
       await openEnvelope(envelope)
       toast.success('Project imported', `${saved.annotations.length} regions restored.`)
@@ -186,11 +275,19 @@ export function ProjectBrowserModal({
       open={open}
       onClose={onClose}
       closeDisabled={busy}
-      title={missing ? 'Video not cached' : 'Open project'}
+      title={
+        missing
+          ? degraded
+            ? 'Choose the video file'
+            : 'Video not cached'
+          : 'Open project'
+      }
       subtitle={
         missing
           ? missing.video.title || missing.video.video_id
-          : 'Projects are stored as portable JSON files in your local data folder.'
+          : degraded
+            ? 'Projects are stored in this browser. Download a JSON copy to move one to the local app.'
+            : 'Projects are stored as portable JSON files in your local data folder.'
       }
       size="md"
       footer={
@@ -206,14 +303,30 @@ export function ProjectBrowserModal({
             >
               Back to projects
             </Button>
+            {degraded && isHttpUrl(missing.video.source_url) && (
+              <Button
+                variant="quiet"
+                icon={<Link2 className="h-3.5 w-3.5" />}
+                disabled={busy}
+                onClick={() => void applyUrl(missing.video.source_url)}
+              >
+                Use original link
+              </Button>
+            )}
             <Button
               variant="primary"
-              icon={<Download className="h-3.5 w-3.5" />}
+              icon={
+                degraded ? (
+                  <FileVideo className="h-3.5 w-3.5" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )
+              }
               onClick={() => void handleDownloadMissing()}
               loading={Boolean(jobProgress)}
               disabled={busy}
             >
-              Download source video
+              {degraded ? 'Choose video file' : 'Download source video'}
             </Button>
           </>
         ) : (
@@ -236,13 +349,24 @@ export function ProjectBrowserModal({
       {missing ? (
         <div className="space-y-4">
           <p className="text-[11.5px] leading-relaxed text-zinc-400">
-            The project file is safe, but its source video is missing from the local cache.
-            Download it again to restore this workspace.
+            {degraded
+              ? 'The project file is safe, but this browser does not keep the video. Pick the same file again — or use its original link — to restore this workspace.'
+              : 'The project file is safe, but its source video is missing from the local cache. Download it again to restore this workspace.'}
           </p>
           <div className="rounded-lg border border-ink-700 bg-ink-900/60 p-3">
-            <div className="label mb-1.5">Original source</div>
+            <div className="label mb-1.5">
+              {degraded && isHttpUrl(missing.video.source_url)
+                ? 'Original link'
+                : degraded
+                  ? 'Original file'
+                  : 'Original source'}
+            </div>
             <div className="break-all font-mono text-[10px] leading-relaxed text-zinc-500">
-              {missing.video.source_url}
+              {degraded && isHttpUrl(missing.video.source_url)
+                ? missing.video.source_url
+                : degraded
+                  ? missing.video.filename
+                  : missing.video.source_url}
             </div>
           </div>
           {jobProgress && (
@@ -359,12 +483,12 @@ export function ProjectBrowserModal({
                       {project.video_available ? (
                         <span className="inline-flex items-center gap-1 rounded border border-emerald-500/20 bg-emerald-500/[0.05] px-1.5 py-0.5 text-[8px] text-emerald-400/80">
                           <HardDrive className="h-2.5 w-2.5" />
-                          cached
+                          {degraded ? 'ready' : 'cached'}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/20 bg-amber-500/[0.05] px-1.5 py-0.5 text-[8px] text-amber-400/80">
                           <Download className="h-2.5 w-2.5" />
-                          missing
+                          {degraded ? 'needs file' : 'missing'}
                         </span>
                       )}
                     </span>
@@ -376,7 +500,9 @@ export function ProjectBrowserModal({
 
           <div className="flex items-center gap-2 rounded-lg border border-ink-700/70 bg-ink-900/30 px-3 py-2 text-[9px] text-zinc-600">
             <FileJson className="h-3 w-3 shrink-0" />
-            Project JSON files are portable. Import one from another machine to continue.
+            {degraded
+              ? 'Project JSON files are portable: download one from the project list and import it in the local app.'
+              : 'Project JSON files are portable. Import one from another machine to continue.'}
           </div>
         </div>
       )}
@@ -387,6 +513,18 @@ export function ProjectBrowserModal({
         accept="application/json,.json"
         className="hidden"
         onChange={(event) => void handleImport(event.target.files?.[0] ?? null)}
+      />
+
+      <input
+        ref={videoRef}
+        type="file"
+        accept="video/*,.mkv,.avi,.m4v"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0] ?? null
+          if (file) void applyPickedFile(file)
+          if (videoRef.current) videoRef.current.value = ''
+        }}
       />
     </Modal>
   )

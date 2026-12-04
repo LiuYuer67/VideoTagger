@@ -1,7 +1,8 @@
 import { useProjectStore } from '../stores/projectStore'
 import { toast } from '../stores/toastStore'
 import type { Project } from '../types'
-import { ApiError, api, errorMessage } from './api'
+import { ApiError, errorMessage } from './api'
+import { backend } from './backend'
 import { removeDraft, saveDraft } from './drafts'
 
 export async function persistCurrentProject(options: { quiet?: boolean } = {}): Promise<Project | null> {
@@ -12,13 +13,13 @@ export async function persistCurrentProject(options: { quiet?: boolean } = {}): 
   try {
     let saved: Project
     if (state.persisted) {
-      saved = await api.updateProject(projectAtStart)
+      saved = await backend.updateProject(projectAtStart)
     } else {
       try {
-        saved = await api.createProject(projectAtStart)
+        saved = await backend.createProject(projectAtStart)
       } catch (error) {
         if (error instanceof ApiError && error.code === 'PROJECT_EXISTS') {
-          saved = await api.updateProject(projectAtStart)
+          saved = await backend.updateProject(projectAtStart)
         } else {
           throw error
         }
@@ -38,7 +39,12 @@ export async function persistCurrentProject(options: { quiet?: boolean } = {}): 
     current.markSaved(saved)
     removeDraft(saved.project_id)
     if (!options.quiet) {
-      toast.success('Project saved', 'All annotations are stored on disk.')
+      toast.success(
+        'Project saved',
+        backend.isDegraded()
+          ? 'All annotations are stored in this browser.'
+          : 'All annotations are stored on disk.',
+      )
     }
     return saved
   } catch (error) {

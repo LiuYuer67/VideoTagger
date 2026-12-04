@@ -6,6 +6,7 @@ import {
   Clock3,
   Download,
   FileJson,
+  FileVideo,
   Film,
   FolderOpen,
   HardDrive,
@@ -23,7 +24,14 @@ import { Button } from '../components/ui/Button'
 import { Wordmark } from '../components/ui/Logo'
 import { Modal } from '../components/ui/Modal'
 import { ProgressBar } from '../components/ui/ProgressBar'
-import { api, errorMessage, watchJob } from '../services/api'
+import { errorMessage, watchJob } from '../services/api'
+import { backend } from '../services/backend'
+import { withVideo } from '../services/browser/projects'
+import {
+  loadFile as loadLocalVideo,
+  loadUrl as loadLocalVideoUrl,
+  type LoadProgressHandler,
+} from '../services/browser/videoSession'
 import { clearLastProject, getLastProject, readDraftById, removeDraft } from '../services/drafts'
 import {
   openDraftWorkspace,
@@ -32,13 +40,13 @@ import {
   videoRefFromInfo,
 } from '../services/workspace'
 import { toast } from '../stores/toastStore'
+import { useAppMode } from '../stores/appModeStore'
 import { useProjectStore } from '../stores/projectStore'
 import type {
   DraftSnapshot,
   HealthInfo,
   Job,
   Project,
-  ProjectEnvelope,
   ProjectSummary,
   VideoInfo,
   VideoLoadResult,
@@ -54,9 +62,21 @@ interface LoadProgress {
   targetProjectId: string | null
 }
 
-const PHASES = [
+/** What a picked local video should become once it has been read. */
+type LocalTarget =
+  | { kind: 'new' }
+  | { kind: 'project'; project: Project }
+  | { kind: 'draft'; draft: DraftSnapshot }
+
+const SERVER_PHASES = [
   { id: 'cache', label: 'Cache' },
   { id: 'download', label: 'Download' },
+  { id: 'metadata', label: 'Metadata' },
+  { id: 'thumbnails', label: 'Filmstrip' },
+]
+
+const BROWSER_PHASES = [
+  { id: 'cache', label: 'Read' },
   { id: 'metadata', label: 'Metadata' },
   { id: 'thumbnails', label: 'Filmstrip' },
 ]
@@ -66,7 +86,18 @@ function phaseReached(current: string, target: string): boolean {
   return order.indexOf(current) >= order.indexOf(target)
 }
 
+function isHttpUrl(value: string | undefined): boolean {
+  if (!value) return false
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 export function VideoSelection() {
+  const degraded = useAppMode((state) => state.mode === 'browser')
   const [url, setUrl] = useState('')
   const [load, setLoad] = useState<LoadProgress | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -79,13 +110,16 @@ export function VideoSelection() {
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [lastProjectId, setLastProjectId] = useState<string | null>(getLastProject())
   const [unsavedDraft, setUnsavedDraft] = useState<DraftSnapshot | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [pendingTarget, setPendingTarget] = useState<LocalTarget | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
+  const videoInputRef = useRef<HTMLInputElement>(null)
 
   const refreshProjects = useCallback(async () => {
     setProjectsLoading(true)
     try {
-      const list = await api.listProjects()
+      const list = await backend.listProjects()
       setProjects(list)
     } catch (error) {
       toast.error('Could not load projects', errorMessage(error))
@@ -96,7 +130,7 @@ export function VideoSelection() {
 
   useEffect(() => {
     void refreshProjects()
-    api
+    backend
       .health()
       .then(setHealth)
       .catch(() => setHealth(null))
@@ -121,6 +155,13 @@ export function VideoSelection() {
     setLastProjectId(project.project_id)
   }
 
+  const pickLocalVideo = (target: LocalTarget) => {
+    setPendingTarget(target)
+    videoInputRef.current?.click()
+  }
+
+  /* ------------------------------------------------------------- server loading */
+
   const runLoad = async (sourceUrl: string, targetProject: Project | null) => {
     controllerRef.current?.abort()
     const controller = new AbortController()
@@ -130,13 +171,13 @@ export function VideoSelection() {
     setLoad({
       jobId: '',
       progress: 0,
-      message: 'Preparing video…',
+      message: 'Preparing video...',
       phase: 'queued',
       targetProjectId: targetProject?.project_id ?? null,
     })
 
     try {
-      const started = await api.startVideoLoad(sourceUrl)
+      const started = await backend.startVideoLoad(sourceUrl)
       const job = await watchJob<VideoLoadResult>(
         'video',
         started.job_id,
@@ -172,6 +213,7 @@ export function VideoSelection() {
         openNewWorkspace(video)
       }
       setLoad(null)
+      void refreshProjects()
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
       const message = errorMessage(error)
@@ -181,8 +223,87 @@ export function VideoSelection() {
     }
   }
 
+  /* ------------------------------------------------------------ browser loading */
+
+  const finishLoadedVideo = (video: VideoInfo, target: LocalTarget) => {
+    if (target.kind === 'project') {
+      const { project: updatedProject, videoChanged } = withVideo(
+        target.project,
+        videoRefFromInfo(video),
+      )
+      openLoadedProject(updatedProject, video)
+      setMissingProject(null)
+      if (videoChanged) {
+        useProjectStore.getState().markDirty()
+        toast.info('Video attached', 'Save the project to remember this video reference.')
+      }
+    } else if (target.kind === 'draft') {
+      openDraftWorkspace(target.draft, video)
+      setLastProjectId(target.draft.project.project_id)
+      toast.success('Session restored', 'Save the project to keep these changes.')
+    } else {
+      openNewWorkspace(video)
+    }
+  }
+
+  /** Shared progress/error rails for a picked file and a pasted link. */
+  const runSourceLoad = async (
+    target: LocalTarget,
+    start: (report: LoadProgressHandler) => Promise<VideoInfo>,
+    firstMessage: string,
+  ) => {
+    setLoadError(null)
+    setMissingError(null)
+    const targetProjectId = target.kind === 'project' ? target.project.project_id : null
+    setLoad({
+      jobId: 'local',
+      progress: 0,
+      message: firstMessage,
+      phase: 'cache',
+      targetProjectId,
+    })
+
+    try {
+      const video = await start((progress, phase, message) => {
+        setLoad({ jobId: 'local', progress, message, phase, targetProjectId })
+      })
+      finishLoadedVideo(video, target)
+      setLoad(null)
+      void refreshProjects()
+    } catch (error) {
+      const message = errorMessage(error)
+      setLoadError(message)
+      setMissingError(message)
+      setLoad(null)
+      if (target.kind !== 'new') toast.error('Could not read that video', message)
+    }
+  }
+
+  const runLocalLoad = (file: File, target: LocalTarget) =>
+    runSourceLoad(target, (report) => loadLocalVideo(file, report), 'Reading the video file...')
+
+  const runUrlLoad = (rawUrl: string, target: LocalTarget) =>
+    runSourceLoad(target, (report) => loadLocalVideoUrl(rawUrl, report), 'Connecting to the video...')
+
+  const handleVideoFile = (file: File | null) => {
+    const target = pendingTarget
+    setPendingTarget(null)
+    if (!file || !target) return
+    void runLocalLoad(file, target)
+  }
+
+  /* --------------------------------------------------------------------- actions */
+
   const handleLoadNew = () => {
     const value = url.trim()
+    if (degraded) {
+      if (!value) {
+        setLoadError('Paste a direct video link, or choose a file.')
+        return
+      }
+      void runUrlLoad(value, { kind: 'new' })
+      return
+    }
     if (!value) {
       setLoadError('Paste a YouTube URL to load a video.')
       return
@@ -195,13 +316,13 @@ export function VideoSelection() {
     setOpeningId(projectId)
     setLoadError(null)
     try {
-      const envelope: ProjectEnvelope = await api.getProject(projectId)
+      const envelope = await backend.getProject(projectId)
       if (!envelope.video_available) {
         setMissingProject(envelope.project)
         setMissingError(null)
         return
       }
-      const video = await api.getVideo(envelope.project.video.video_id)
+      const video = await backend.getVideo(envelope.project.video.video_id)
       openLoadedProject(envelope.project, video)
     } catch (error) {
       const message = errorMessage(error)
@@ -212,20 +333,29 @@ export function VideoSelection() {
     }
   }
 
-  const handleDelete = async (project: ProjectSummary) => {
+  const handleDelete = async (project: { project_id: string; title: string }) => {
     const confirmed = window.confirm(
-      `Delete the project “${project.title}”?\n\nThe cached video and exported images are kept.`,
+      `Delete the project “${project.title}”?\n\n${
+        degraded
+          ? 'The video file on your machine and any exported images are untouched.'
+          : 'The cached video and exported images are kept.'
+      }`,
     )
     if (!confirmed) return
     setDeletingId(project.project_id)
     try {
-      await api.deleteProject(project.project_id)
+      await backend.deleteProject(project.project_id)
       setProjects((items) => items.filter((item) => item.project_id !== project.project_id))
       if (lastProjectId === project.project_id) {
         setLastProjectId(null)
         clearLastProject()
       }
-      toast.success('Project deleted', 'The source video remains in the local cache.')
+      toast.success(
+        'Project deleted',
+        degraded
+          ? 'The project is no longer stored in this browser.'
+          : 'The source video remains in the local cache.',
+      )
     } catch (error) {
       toast.error('Could not delete project', errorMessage(error))
     } finally {
@@ -233,16 +363,36 @@ export function VideoSelection() {
     }
   }
 
+  const handleDownloadJson = async (projectId: string) => {
+    try {
+      await backend.downloadProjectJson(projectId)
+      toast.success(
+        'Project JSON downloaded',
+        'Import it in the local app to continue on this machine.',
+      )
+    } catch (error) {
+      toast.error('Could not export the project', errorMessage(error))
+    }
+  }
+
   const handleDownloadMissing = () => {
     if (!missingProject) return
+    if (degraded) {
+      pickLocalVideo({ kind: 'project', project: missingProject })
+      return
+    }
     void runLoad(missingProject.video.source_url, missingProject)
   }
 
   const handleRecoverDraft = async () => {
     if (!unsavedDraft) return
+    if (degraded) {
+      pickLocalVideo({ kind: 'draft', draft: unsavedDraft })
+      return
+    }
     setOpeningId('__draft__')
     try {
-      const video = await api.getVideo(unsavedDraft.project.video.video_id)
+      const video = await backend.getVideo(unsavedDraft.project.video.video_id)
       openDraftWorkspace(unsavedDraft, video)
       setLastProjectId(unsavedDraft.project.project_id)
     } catch (error) {
@@ -272,14 +422,16 @@ export function VideoSelection() {
     try {
       const text = await file.text()
       const data = JSON.parse(text) as Project
-      const saved = await api.importProject(data)
-      const envelope = await api.getProject(saved.project_id)
+      const saved = await backend.importProject(data)
+      void refreshProjects()
+      const envelope = await backend.getProject(saved.project_id)
       if (!envelope.video_available) {
         setMissingProject(envelope.project)
         setMissingError(null)
+        toast.info('Project imported', 'Choose its video file to continue.')
         return
       }
-      const video = await api.getVideo(envelope.project.video.video_id)
+      const video = await backend.getVideo(envelope.project.video.video_id)
       openLoadedProject(envelope.project, video)
       toast.success('Project imported', `${saved.annotations.length} regions restored.`)
     } catch (error) {
@@ -291,6 +443,7 @@ export function VideoSelection() {
 
   const busy = Boolean(load)
   const activePhase = load?.phase ?? ''
+  const phases = degraded ? BROWSER_PHASES : SERVER_PHASES
   const latestProject = lastProjectId
     ? projects.find((item) => item.project_id === lastProjectId)
     : null
@@ -303,7 +456,9 @@ export function VideoSelection() {
         <div className="flex items-center gap-2">
           <span className="hidden items-center gap-2 rounded-full border border-ink-700 bg-ink-850/70 px-3 py-1.5 text-[10.5px] font-medium text-zinc-500 sm:flex">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            Local-first · Nothing leaves this machine
+            {degraded
+              ? 'Browser-only build · Nothing is uploaded'
+              : 'Local-first · Nothing leaves this machine'}
           </span>
           <button
             onClick={() => importInputRef.current?.click()}
@@ -331,50 +486,140 @@ export function VideoSelection() {
               <span className="text-zinc-500">Tag without friction.</span>
             </h1>
             <p className="mt-5 max-w-[520px] text-[13.5px] leading-6 text-zinc-500">
-              Load a YouTube video, scrub its timeline, draw exact regions, and export
-              numbered PNGs with matching tag files. Built for long sessions and thousands
-              of annotations.
+              {degraded
+                ? 'Open a video file from this computer — or paste a direct link — scrub its timeline, draw exact regions, and export numbered PNGs with matching tag files. Everything happens in this tab.'
+                : 'Load a YouTube video, scrub its timeline, draw exact regions, and export numbered PNGs with matching tag files. Built for long sessions and thousands of annotations.'}
             </p>
 
             <div className="mt-8 max-w-[620px] rounded-xl border border-ink-700 bg-ink-850/85 p-1.5 shadow-panel backdrop-blur">
               <div className="rounded-[9px] border border-ink-700/70 bg-ink-900/60 p-4">
-                <label htmlFor="video-url" className="label mb-2.5 block">
-                  YouTube source
-                </label>
-                <div className="flex items-stretch gap-2">
-                  <div className="relative min-w-0 flex-1">
-                    <Youtube className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-600" />
-                    <input
-                      id="video-url"
-                      value={url}
-                      onChange={(event) => {
-                        setUrl(event.target.value)
-                        if (loadError) setLoadError(null)
+                {degraded ? (
+                  <>
+                    <span className="label mb-2.5 block">Video file</span>
+                    <div
+                      onDragOver={(event) => {
+                        event.preventDefault()
+                        setDragging(true)
                       }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') {
-                          event.preventDefault()
-                          handleLoadNew()
-                        }
+                      onDragLeave={() => setDragging(false)}
+                      onDrop={(event) => {
+                        event.preventDefault()
+                        setDragging(false)
+                        if (busy) return
+                        const file = event.dataTransfer.files?.[0]
+                        if (file) void runLocalLoad(file, { kind: 'new' })
                       }}
-                      disabled={busy}
-                      className="field h-11 pl-9 font-medium"
-                      placeholder="https://www.youtube.com/watch?v=…"
-                      spellCheck={false}
-                      autoComplete="off"
-                    />
-                  </div>
-                  <Button
-                    variant="primary"
-                    className="h-11 shrink-0 px-4"
-                    onClick={handleLoadNew}
-                    loading={busy}
-                    disabled={busy}
-                    icon={<ArrowRight className="h-4 w-4" />}
-                  >
-                    Load video
-                  </Button>
-                </div>
+                      className={cn(
+                        'flex flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed px-4 py-6 text-center transition-colors',
+                        dragging
+                          ? 'border-accent/60 bg-accent/[0.07]'
+                          : 'border-ink-650 bg-ink-950/40',
+                      )}
+                    >
+                      <FileVideo className="h-5 w-5 text-zinc-600" />
+                      <div className="text-[12px] text-zinc-300">
+                        Drop a video here, or choose a file
+                      </div>
+                      <div className="max-w-[300px] text-[9.5px] leading-relaxed text-zinc-600">
+                        MP4 (H.264) and WebM play everywhere. The file is read from disk and never
+                        uploaded.
+                      </div>
+                      <Button
+                        variant="primary"
+                        className="mt-1 h-9"
+                        onClick={() => pickLocalVideo({ kind: 'new' })}
+                        loading={busy}
+                        disabled={busy}
+                        icon={<FolderOpen className="h-3.5 w-3.5" />}
+                      >
+                        Choose video file
+                      </Button>
+                    </div>
+
+                    <div className="mt-4">
+                      <label htmlFor="video-link" className="label mb-2 block">
+                        ...or a direct video link
+                      </label>
+                      <div className="flex items-stretch gap-2">
+                        <div className="relative min-w-0 flex-1">
+                          <Link2 className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-600" />
+                          <input
+                            id="video-link"
+                            value={url}
+                            onChange={(event) => {
+                              setUrl(event.target.value)
+                              if (loadError) setLoadError(null)
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault()
+                                handleLoadNew()
+                              }
+                            }}
+                            disabled={busy}
+                            className="field h-9 pl-8 text-[12px] font-medium"
+                            placeholder="https://example.com/clip.mp4"
+                            spellCheck={false}
+                            autoComplete="off"
+                          />
+                        </div>
+                        <Button
+                          className="h-9 shrink-0 px-3 text-[11px]"
+                          onClick={handleLoadNew}
+                          loading={busy}
+                          disabled={busy}
+                        >
+                          Load link
+                        </Button>
+                      </div>
+                      <p className="mt-1.5 text-[9px] leading-relaxed text-zinc-600">
+                        A link to a video file only (MP4/WebM). The host has to allow cross-origin
+                        reads so frames can be captured. YouTube pages need the local server —
+                        this build cannot download them.
+                      </p>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="video-url" className="label mb-2.5 block">
+                      YouTube source
+                    </label>
+                    <div className="flex items-stretch gap-2">
+                      <div className="relative min-w-0 flex-1">
+                        <Youtube className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-600" />
+                        <input
+                          id="video-url"
+                          value={url}
+                          onChange={(event) => {
+                            setUrl(event.target.value)
+                            if (loadError) setLoadError(null)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              handleLoadNew()
+                            }
+                          }}
+                          disabled={busy}
+                          className="field h-11 pl-9 font-medium"
+                          placeholder="https://www.youtube.com/watch?v=..."
+                          spellCheck={false}
+                          autoComplete="off"
+                        />
+                      </div>
+                      <Button
+                        variant="primary"
+                        className="h-11 shrink-0 px-4"
+                        onClick={handleLoadNew}
+                        loading={busy}
+                        disabled={busy}
+                        icon={<ArrowRight className="h-4 w-4" />}
+                      >
+                        Load video
+                      </Button>
+                    </div>
+                  </>
+                )}
 
                 {load && (
                   <div className="mt-4 rounded-lg border border-accent/20 bg-accent/[0.045] p-3.5 animate-fade-in">
@@ -389,7 +634,7 @@ export function VideoSelection() {
                     </div>
                     <ProgressBar value={load.progress} />
                     <div className="mt-3 flex flex-wrap gap-1.5">
-                      {PHASES.map((phase) => {
+                      {phases.map((phase) => {
                         const reached = phaseReached(activePhase, phase.id)
                         const active = activePhase === phase.id
                         return (
@@ -428,7 +673,7 @@ export function VideoSelection() {
                   </div>
                 )}
 
-                {health && (!health.ffmpeg || !health.ffprobe || !health.ytdlp) && (
+                {!degraded && health && (!health.ffmpeg || !health.ffprobe || !health.ytdlp) && (
                   <div className="mt-3 flex items-start gap-2 text-[10.5px] leading-relaxed text-amber-400/80">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>
@@ -443,6 +688,17 @@ export function VideoSelection() {
                       . Install them and restart the server.
                     </span>
                   </div>
+                )}
+
+                {degraded && (
+                  <p className="mt-3 flex items-start gap-2 text-[9.5px] leading-relaxed text-zinc-600">
+                    <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
+                    <span>
+                      Browser-only mode: there is no YouTube download, disk cache or server-side FFmpeg export.
+                      A direct video link works when the host allows cross-origin reads; projects
+                      live in this browser, and the JSON download moves one to the local app.
+                    </span>
+                  </p>
                 )}
               </div>
             </div>
@@ -465,7 +721,9 @@ export function VideoSelection() {
                   icon: <FolderOpen className="h-3.5 w-3.5" />,
                   number: '03',
                   title: 'Export',
-                  text: 'Sequential PNG + TXT pairs, ready to use.',
+                  text: degraded
+                    ? 'PNG + TXT pairs as one ZIP download.'
+                    : 'Sequential PNG + TXT pairs, ready to use.',
                 },
               ].map((step) => (
                 <div key={step.number} className="border-t border-ink-700/80 pt-3">
@@ -591,7 +849,9 @@ export function VideoSelection() {
                     </div>
                     <div className="text-[12px] font-medium text-zinc-400">No projects yet</div>
                     <p className="mt-1.5 max-w-[230px] text-[10.5px] leading-relaxed text-zinc-600">
-                      Load a YouTube video to start your first tagging session.
+                      {degraded
+                        ? 'Open a video file to start your first tagging session.'
+                        : 'Load a YouTube video to start your first tagging session.'}
                     </p>
                   </div>
                 ) : (
@@ -609,7 +869,7 @@ export function VideoSelection() {
                           }
                         }}
                         className={cn(
-                          'group relative cursor-pointer rounded-lg border border-transparent px-3 py-2.5 transition-colors hover:border-ink-700 hover:bg-ink-800/70',
+                          'group relative cursor-pointer rounded-lg border border-transparent px-3 py-2.5 pb-6 transition-colors hover:border-ink-700 hover:bg-ink-800/70',
                           openingId === project.project_id && 'border-accent/30 bg-ink-800',
                         )}
                       >
@@ -640,38 +900,61 @@ export function VideoSelection() {
                             {project.video_available ? (
                               <span
                                 className="inline-flex items-center gap-1 rounded border border-emerald-500/20 bg-emerald-500/[0.06] px-1.5 py-0.5 text-[8.5px] font-medium text-emerald-400/90"
-                                title="Video is cached locally"
+                                title={
+                                  degraded
+                                    ? 'This video is loaded in the tab'
+                                    : 'Video is cached locally'
+                                }
                               >
                                 <HardDrive className="h-2.5 w-2.5" />
-                                cached
+                                {degraded ? 'ready' : 'cached'}
                               </span>
                             ) : (
                               <span
                                 className="inline-flex items-center gap-1 rounded border border-amber-500/20 bg-amber-500/[0.06] px-1.5 py-0.5 text-[8.5px] font-medium text-amber-400/90"
-                                title="Source video is not in the local cache"
+                                title={
+                                  degraded
+                                    ? 'Pick the video file again to open it'
+                                    : 'Source video is not in the local cache'
+                                }
                               >
                                 <Download className="h-2.5 w-2.5" />
-                                missing
+                                {degraded ? 'needs file' : 'missing'}
                               </span>
                             )}
                           </div>
                         </div>
-                        <button
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            void handleDelete(project)
-                          }}
-                          disabled={deletingId === project.project_id}
-                          className="absolute bottom-2 right-2 rounded p-1 text-zinc-600 opacity-0 transition hover:bg-red-500/10 hover:text-red-400 group-hover:opacity-100 disabled:opacity-50"
-                          title="Delete project"
-                          aria-label={`Delete ${project.title}`}
-                        >
-                          {deletingId === project.project_id ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3 w-3" />
+                        <div className="absolute bottom-1.5 right-1.5 flex items-center gap-0.5">
+                          {degraded && (
+                            <button
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                void handleDownloadJson(project.project_id)
+                              }}
+                              className="rounded p-1 text-zinc-600 opacity-0 transition hover:bg-accent/10 hover:text-accent group-hover:opacity-100 group-focus-visible:opacity-100"
+                              title="Download this project as JSON"
+                              aria-label={`Download ${project.title} as JSON`}
+                            >
+                              <FileJson className="h-3 w-3" />
+                            </button>
                           )}
-                        </button>
+                          <button
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              void handleDelete(project)
+                            }}
+                            disabled={deletingId === project.project_id}
+                            className="rounded p-1 text-zinc-600 opacity-0 transition hover:bg-red-500/10 hover:text-red-400 group-hover:opacity-100 group-focus-visible:opacity-100 disabled:opacity-50"
+                            title="Delete project"
+                            aria-label={`Delete ${project.title}`}
+                          >
+                            {deletingId === project.project_id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" />
+                            )}
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -679,7 +962,11 @@ export function VideoSelection() {
               </div>
 
               <div className="flex items-center justify-between border-t border-ink-700/70 bg-ink-900/30 px-4 py-2.5 text-[9.5px] text-zinc-600">
-                <span>Projects live in ./data/projects</span>
+                <span>
+                  {degraded
+                    ? 'Projects are stored in this browser'
+                    : 'Projects live in ./data/projects'}
+                </span>
                 <button
                   onClick={() => importInputRef.current?.click()}
                   className="font-medium text-zinc-500 transition hover:text-accent"
@@ -695,25 +982,32 @@ export function VideoSelection() {
       <footer className="relative z-10 flex shrink-0 items-center justify-between px-8 pb-5 text-[9.5px] text-zinc-700 lg:px-12">
         <span className="inline-flex items-center gap-2">
           <Link2 className="h-3 w-3" />
-          VideoTagger 1.0 · Local workstation
+          VideoTagger 1.0 · {degraded ? 'Browser build' : 'Local workstation'}
         </span>
-        <div className="flex items-center gap-4">
-          {[
-            { label: 'FFmpeg', ok: health?.ffmpeg },
-            { label: 'FFprobe', ok: health?.ffprobe },
-            { label: 'yt-dlp', ok: health?.ytdlp },
-          ].map((tool) => (
-            <span key={tool.label} className="inline-flex items-center gap-1.5">
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 rounded-full',
-                  tool.ok ? 'bg-emerald-400' : tool.ok === false ? 'bg-red-400' : 'bg-zinc-600',
-                )}
-              />
-              {tool.label}
-            </span>
-          ))}
-        </div>
+        {degraded ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            No backend required
+          </span>
+        ) : (
+          <div className="flex items-center gap-4">
+            {[
+              { label: 'FFmpeg', ok: health?.ffmpeg },
+              { label: 'FFprobe', ok: health?.ffprobe },
+              { label: 'yt-dlp', ok: health?.ytdlp },
+            ].map((tool) => (
+              <span key={tool.label} className="inline-flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    tool.ok ? 'bg-emerald-400' : tool.ok === false ? 'bg-red-400' : 'bg-zinc-600',
+                  )}
+                />
+                {tool.label}
+              </span>
+            ))}
+          </div>
+        )}
       </footer>
 
       <input
@@ -724,6 +1018,17 @@ export function VideoSelection() {
         onChange={(event) => void handleImportFile(event.target.files?.[0] ?? null)}
       />
 
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/*,.mkv,.avi,.m4v"
+        className="hidden"
+        onChange={(event) => {
+          handleVideoFile(event.target.files?.[0] ?? null)
+          if (videoInputRef.current) videoInputRef.current.value = ''
+        }}
+      />
+
       <Modal
         open={Boolean(missingProject)}
         onClose={() => {
@@ -731,7 +1036,9 @@ export function VideoSelection() {
           setMissingProject(null)
           setMissingError(null)
         }}
-        title="Source video is not cached"
+        title={
+          degraded ? 'Attach this project’s video' : 'Source video is not cached'
+        }
         subtitle={missingProject?.video.title || missingProject?.video.video_id}
         footer={
           <>
@@ -745,30 +1052,77 @@ export function VideoSelection() {
             >
               Cancel
             </Button>
+            {degraded && isHttpUrl(missingProject?.video.source_url) && (
+              <Button
+                variant="quiet"
+                icon={<Link2 className="h-3.5 w-3.5" />}
+                disabled={Boolean(load)}
+                onClick={() => {
+                  if (!missingProject) return
+                  const project = missingProject
+                  setMissingProject(null)
+                  void runUrlLoad(project.video.source_url, { kind: 'project', project })
+                }}
+              >
+                Use original link
+              </Button>
+            )}
             <Button
               variant="primary"
-              icon={<Download className="h-3.5 w-3.5" />}
+              icon={
+                degraded ? (
+                  <FileVideo className="h-3.5 w-3.5" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )
+              }
               onClick={handleDownloadMissing}
               loading={Boolean(load)}
               disabled={Boolean(load)}
             >
-              Download video
+              {degraded ? 'Choose video file' : 'Download video'}
             </Button>
           </>
         }
       >
         <div className="space-y-4">
-          <p className="text-[12px] leading-relaxed text-zinc-400">
-            This project references a video that is no longer in the local cache. Download it
-            again from the original source to restore your workspace. Annotations are kept
-            exactly as saved.
-          </p>
-          <div className="rounded-lg border border-ink-700 bg-ink-900/70 p-3">
-            <div className="label mb-1.5">Original source</div>
-            <div className="break-all font-mono text-[10.5px] text-zinc-400">
-              {missingProject?.video.source_url}
-            </div>
-          </div>
+          {degraded ? (
+            <>
+              <p className="text-[12px] leading-relaxed text-zinc-400">
+                This browser build never stores the video itself, so a project reopens by attaching
+                the same file or its original link again. Regions and tags are kept exactly as
+                saved.
+              </p>
+              <div className="rounded-lg border border-ink-700 bg-ink-900/70 p-3">
+                <div className="label mb-1.5">
+                  {isHttpUrl(missingProject?.video.source_url) ? 'Original link' : 'Original file'}
+                </div>
+                <div className="break-all font-mono text-[10.5px] text-zinc-400">
+                  {isHttpUrl(missingProject?.video.source_url)
+                    ? missingProject?.video.source_url
+                    : missingProject?.video.filename || missingProject?.video.source_url}
+                </div>
+                <div className="mt-2 text-[9.5px] leading-relaxed text-zinc-600">
+                  Pick any video — or its link — to continue. If it differs from the original, the
+                  project adopts the new video&apos;s size and duration and is marked unsaved.
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-[12px] leading-relaxed text-zinc-400">
+                This project references a video that is no longer in the local cache. Download it
+                again from the original source to restore your workspace. Annotations are kept
+                exactly as saved.
+              </p>
+              <div className="rounded-lg border border-ink-700 bg-ink-900/70 p-3">
+                <div className="label mb-1.5">Original source</div>
+                <div className="break-all font-mono text-[10.5px] text-zinc-400">
+                  {missingProject?.video.source_url}
+                </div>
+              </div>
+            </>
+          )}
           {load && (
             <div className="rounded-lg border border-accent/20 bg-accent/[0.04] p-3">
               <div className="mb-2 flex items-center justify-between text-[11px] text-zinc-300">

@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FileArchive,
   FileImage,
   FileText,
   FolderOpen,
@@ -14,8 +15,11 @@ import {
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 import { ProgressBar } from '../ui/ProgressBar'
-import { api, errorMessage, watchJob } from '../../services/api'
+import { errorMessage, watchJob } from '../../services/api'
+import { backend } from '../../services/backend'
+import { exportProject } from '../../services/browser/export'
 import { persistCurrentProject } from '../../services/projectActions'
+import { useAppMode } from '../../stores/appModeStore'
 import { useProjectStore } from '../../stores/projectStore'
 import { toast } from '../../stores/toastStore'
 import type { ExportResult, Job } from '../../types'
@@ -27,6 +31,7 @@ type Phase = 'idle' | 'running' | 'success' | 'error'
 export function ExportModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const project = useProjectStore((state) => state.project)
   const dirty = useProjectStore((state) => state.dirty)
+  const degraded = useAppMode((state) => state.mode === 'browser')
   const [phase, setPhase] = useState<Phase>('idle')
   const [progress, setProgress] = useState(0)
   const [message, setMessage] = useState('')
@@ -52,7 +57,7 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
     if (!project || total === 0) return
     setPhase('running')
     setProgress(0)
-    setMessage('Saving project…')
+    setMessage('Saving project...')
     setError(null)
     setResult(null)
     try {
@@ -63,8 +68,26 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
             'The project must be saved before exporting.',
         )
       }
-      setMessage('Starting export…')
-      const started = await api.startExport(saved.project_id)
+
+      if (degraded) {
+        setMessage('Rendering crops...')
+        const exported = await exportProject(saved, (nextProgress, nextMessage) => {
+          setProgress(nextProgress)
+          setMessage(nextMessage)
+        })
+        setResult(exported)
+        setProgress(100)
+        setMessage('Export complete')
+        setPhase('success')
+        toast.success(
+          'Export complete',
+          `${exported.image_count} PNG + TXT pairs downloaded as ${exported.path}.`,
+        )
+        return
+      }
+
+      setMessage('Starting export...')
+      const started = await backend.startExport(saved.project_id)
       const job = await watchJob<ExportResult>('export', started.job_id, (update: Job<ExportResult>) => {
         setProgress(update.progress)
         setMessage(update.message)
@@ -87,9 +110,9 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
   }
 
   const handleOpenFolder = async () => {
-    if (!result) return
+    if (!result || degraded) return
     try {
-      await api.openExportFolder(result.folder_name)
+      await backend.openExportFolder(result.folder_name)
     } catch (caught) {
       toast.error('Could not open folder', errorMessage(caught))
     }
@@ -99,7 +122,7 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
     if (!result) return
     try {
       await navigator.clipboard.writeText(result.path)
-      toast.success('Path copied')
+      toast.success(degraded ? 'File name copied' : 'Path copied')
     } catch {
       toast.error('Could not copy path')
     }
@@ -119,13 +142,23 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
             <Button variant="quiet" onClick={onClose}>
               Done
             </Button>
-            <Button
-              variant="primary"
-              icon={<FolderOpen className="h-3.5 w-3.5" />}
-              onClick={() => void handleOpenFolder()}
-            >
-              Open export folder
-            </Button>
+            {degraded ? (
+              <Button
+                variant="primary"
+                icon={<Package className="h-3.5 w-3.5" />}
+                onClick={() => void handleStart()}
+              >
+                Export again
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                icon={<FolderOpen className="h-3.5 w-3.5" />}
+                onClick={() => void handleOpenFolder()}
+              >
+                Open export folder
+              </Button>
+            )}
           </>
         ) : phase === 'error' ? (
           <>
@@ -138,7 +171,7 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
           </>
         ) : running ? (
           <Button variant="quiet" disabled loading>
-            Exporting…
+            Exporting...
           </Button>
         ) : (
           <>
@@ -195,18 +228,29 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
           <div className="rounded-lg border border-ink-700 bg-ink-900/45 p-3.5">
             <div className="label mb-2">Output</div>
             <div className="flex items-start gap-2.5">
-              <FolderOpen className="mt-0.5 h-4 w-4 shrink-0 text-zinc-600" />
+              {degraded ? (
+                <FileArchive className="mt-0.5 h-4 w-4 shrink-0 text-zinc-600" />
+              ) : (
+                <FolderOpen className="mt-0.5 h-4 w-4 shrink-0 text-zinc-600" />
+              )}
               <div className="min-w-0 text-[10.5px] leading-relaxed text-zinc-500">
                 <div className="font-mono text-zinc-400">
-                  data/exports/{'{video_title}'}_export_{'{timestamp}'}/
+                  {degraded
+                    ? '{video_title}_export_{timestamp}.zip'
+                    : 'data/exports/{video_title}_export_{timestamp}/'}
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[9px] text-zinc-600">
                   <span>1.png</span>
                   <span>1.txt</span>
                   <span>2.png</span>
                   <span>2.txt</span>
-                  <span>…</span>
+                  <span>...</span>
                 </div>
+                {degraded && (
+                  <div className="mt-1.5 text-[9px] leading-relaxed text-zinc-600">
+                    Rendered by this tab and saved through your browser&apos;s downloads.
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -245,7 +289,9 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
               <div>
                 <div className="text-[12px] font-medium text-zinc-200">{message}</div>
                 <div className="mt-0.5 text-[9.5px] text-zinc-600">
-                  Processing frame crops at full resolution
+                  {degraded
+                    ? 'Drawing each crop at source resolution in this tab'
+                    : 'Processing frame crops at full resolution'}
                 </div>
               </div>
             </div>
@@ -269,7 +315,9 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
             </div>
           </div>
           <p className="text-[9.5px] leading-relaxed text-zinc-600">
-            Export runs in the background. Keep this window open until it completes.
+            {degraded
+              ? 'Export runs in this tab. Keep this window open until the ZIP download starts.'
+              : 'Export runs in the background. Keep this window open until it completes.'}
           </p>
         </div>
       )}
@@ -282,7 +330,8 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
             </span>
             <div className="text-[14px] font-semibold text-zinc-100">Export complete</div>
             <div className="mt-1 text-[10.5px] text-zinc-500">
-              {result.image_count} PNG crops and {result.tag_file_count} tag files saved.
+              {result.image_count} PNG crops and {result.tag_file_count} tag files{' '}
+              {degraded ? 'packed into one archive.' : 'saved.'}
             </div>
           </div>
 
@@ -313,20 +362,22 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
 
           <div className="rounded-lg border border-ink-700 bg-ink-900/55 p-3">
             <div className="mb-1.5 flex items-center justify-between">
-              <span className="label">Folder</span>
+              <span className="label">{degraded ? 'Download' : 'Folder'}</span>
               <button
                 onClick={() => void handleCopy()}
                 className="inline-flex items-center gap-1 text-[9px] text-zinc-600 transition hover:text-zinc-300"
               >
                 <Copy className="h-2.5 w-2.5" />
-                copy path
+                {degraded ? 'copy name' : 'copy path'}
               </button>
             </div>
             <div className="break-all font-mono text-[9.5px] leading-relaxed text-zinc-400">
               {result.path}
             </div>
             <div className="mt-2 border-t border-ink-700/70 pt-2 text-[8.5px] text-zinc-600">
-              {result.width} × {result.height} source · crops preserve original resolution
+              {degraded
+                ? `${result.width} × ${result.height} source · saved to your browser's downloads`
+                : `${result.width} × ${result.height} source · crops preserve original resolution`}
             </div>
           </div>
         </div>
@@ -342,7 +393,9 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
             </div>
           </div>
           <p className="text-[9.5px] leading-relaxed text-zinc-600">
-            No partial export folder is left behind. Your project and annotations are unchanged.
+            {degraded
+              ? 'Nothing was downloaded. Your project and annotations are unchanged.'
+              : 'No partial export folder is left behind. Your project and annotations are unchanged.'}
           </p>
         </div>
       )}

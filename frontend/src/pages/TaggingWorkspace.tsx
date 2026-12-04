@@ -137,6 +137,7 @@ export function TaggingWorkspace() {
   const projectTitle = useProjectStore((state) => state.project?.video.title ?? '')
   const projectId = useProjectStore((state) => state.project?.project_id ?? '')
   const videoId = useProjectStore((state) => state.project?.video.video_id ?? '')
+  const videoFilename = useProjectStore((state) => state.project?.video.filename ?? '')
   const regionCount = useProjectStore((state) => state.project?.annotations.length ?? 0)
   const dirty = useProjectStore((state) => state.dirty)
   const persisted = useProjectStore((state) => state.persisted)
@@ -450,6 +451,7 @@ export function TaggingWorkspace() {
       <WorkspaceHeader
         title={projectTitle}
         videoId={videoId}
+        videoFilename={videoFilename}
         regionCount={regionCount}
         dirty={dirty}
         persisted={persisted}

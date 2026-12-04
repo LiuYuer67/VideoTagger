@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tagboard — fast image tagging</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- Main workspace -------------------------------------------------- -->
+    <div class="workspace" id="workspace" hidden>
+      <header class="topbar">
+        <div class="slot slot-left">
+          <button class="folder-chip" id="folderButton" type="button" title="Choose another folder">
+            <span class="folder-dot"></span>
+            <span class="folder-text">
+              <span class="folder-name" id="folderName">folder</span>
+              <span class="folder-path" id="folderPath"></span>
+            </span>
+          </button>
+        </div>
+
+        <div class="slot slot-input">
+          <input
+            id="tagInput"
+            class="tag-input"
+            type="text"
+            placeholder="Tag..."
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="Filter or create a tag"
+          />
+          <button class="input-clear" id="clearTagButton" type="button" title="Clear tag (Esc)" hidden>
+            &times;
+          </button>
+
+          <form class="new-tag" id="newTagForm" hidden>
+            <input
+              id="newTagInput"
+              class="new-tag-input"
+              type="text"
+              placeholder="New tag name"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="New tag name"
+            />
+            <button class="btn btn-primary" type="submit">Add</button>
+          </form>
+        </div>
+
+        <div class="slot slot-tags">
+          <div class="tag-list" id="tagList" role="listbox" aria-label="Tags"></div>
+        </div>
+
+        <div class="slot slot-actions">
+          <span class="pending" id="pendingLabel" hidden></span>
+          <button class="btn" id="discardButton" type="button" hidden>Discard</button>
+          <button class="btn btn-primary" id="updateButton" type="button" disabled>Update</button>
+        </div>
+      </header>
+
+      <main class="grid" id="grid" aria-label="Images"></main>
+
+      <div class="grid-empty" id="gridEmpty" hidden>
+        <p>No <code>.png</code> files in this folder.</p>
+      </div>
+    </div>
+
+    <!-- Folder picker --------------------------------------------------- -->
+    <div class="picker" id="picker" hidden>
+      <div class="picker-card" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
+        <header class="picker-head">
+          <div>
+            <h1 id="pickerTitle">Choose a folder</h1>
+            <p class="picker-sub" id="pickerSub">
+              Tagboard edits the <code>.txt</code> tag files next to your images.
+            </p>
+          </div>
+          <button class="picker-close" id="pickerClose" type="button" title="Close" hidden>&times;</button>
+        </header>
+
+        <!-- Static (no server) build: the browser hands over the folder. -->
+        <div class="static-picker" id="staticPicker" hidden>
+          <p id="staticHint">
+            The browser asks for the folder directly. Tag files are written in place; nothing is
+            uploaded.
+          </p>
+          <div class="static-actions">
+            <button class="btn btn-primary" id="chooseFolderButton" type="button">
+              Choose folder
+            </button>
+          </div>
+          <div class="static-note">
+            Chrome and Edge can write the <code>.txt</code> files where they are. Elsewhere the
+            changed files download as a ZIP that you place in the folder.
+          </div>
+          <input
+            id="directoryInput"
+            type="file"
+            webkitdirectory
+            directory
+            multiple
+            hidden
+          />
+        </div>
+
+        <div class="places" id="places"></div>
+
+        <form class="path-bar" id="pathForm">
+          <input
+            id="pathInput"
+            class="path-input"
+            type="text"
+            placeholder="Paste a folder path..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Folder path"
+          />
+          <button class="btn" type="submit">Go</button>
+        </form>
+
+        <div class="crumbs" id="crumbs"></div>
+
+        <div class="folder-list" id="folderList" role="list"></div>
+
+        <footer class="picker-foot">
+          <span class="picker-hint" id="pickerHint">Navigate to the folder holding your images.</span>
+          <div class="picker-actions">
+            <button class="btn" id="upButton" type="button">Up</button>
+            <button class="btn btn-primary" id="openButton" type="button">Open this folder</button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <script src="app.js" type="module"></script>
+  </body>
+</html>

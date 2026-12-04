@@ -11,11 +11,13 @@ import {
 import { Button } from '../ui/Button'
 import { Wordmark } from '../ui/Logo'
 import { cn } from '../../utils/cn'
+import { useAppMode } from '../../stores/appModeStore'
 import type { SaveState } from '../../stores/projectStore'
 
 interface WorkspaceHeaderProps {
   title: string
   videoId: string
+  videoFilename: string
   regionCount: number
   dirty: boolean
   persisted: boolean
@@ -39,6 +41,7 @@ function savedTime(iso: string | null): string {
 export function WorkspaceHeader({
   title,
   videoId,
+  videoFilename,
   regionCount,
   dirty,
   persisted,
@@ -51,6 +54,7 @@ export function WorkspaceHeader({
   onExport,
   onShowShortcuts,
 }: WorkspaceHeaderProps) {
+  const degraded = useAppMode((state) => state.mode === 'browser')
   const saving = saveState === 'saving'
   return (
     <header className="flex h-[54px] shrink-0 items-center justify-between border-b border-ink-700/80 bg-[#0d1014] px-3">
@@ -75,7 +79,9 @@ export function WorkspaceHeader({
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-2 text-[8.5px] text-zinc-600">
-            <span className="timecode">YT · {videoId}</span>
+            <span className="timecode max-w-[280px] truncate" title={degraded ? videoFilename : videoId}>
+              {degraded ? `Local · ${videoFilename || videoId}` : `YT · ${videoId}`}
+            </span>
             <span className="h-2 w-px bg-ink-700" />
             <span>
               {regionCount} region{regionCount === 1 ? '' : 's'}
@@ -95,7 +101,7 @@ export function WorkspaceHeader({
               {saving ? (
                 <>
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  Saving…
+                  Saving...
                 </>
               ) : saveState === 'error' ? (
                 <>

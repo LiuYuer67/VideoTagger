@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import type { Annotation, BoundingBox, VideoInfo } from '../../types'
-import { streamUrl } from '../../services/api'
+import { useAppMode } from '../../stores/appModeStore'
+import { useProjectStore } from '../../stores/projectStore'
 import { BoundingBoxOverlay } from '../BoundingBox/BoundingBoxOverlay'
 import { formatTimecode } from '../../utils/time'
 
@@ -20,6 +21,60 @@ interface VideoStageProps {
   onLoadedMetadata: () => void
   onSeeked: () => void
   onPlaybackError: (message: string) => void
+}
+
+function formatFps(fps: number): string {
+  return fps.toFixed(3).replace(/\.?0+$/, '')
+}
+
+/**
+ * A browser cannot read a container's frame rate, so the detected value may be
+ * a guess. It stays an overlay control only in the degraded build; the local
+ * backend always knows the real rate.
+ */
+function FrameRateControl({ fps }: { fps: number }) {
+  const setVideoFps = useProjectStore((state) => state.setVideoFps)
+  const [draft, setDraft] = useState(formatFps(fps))
+
+  useEffect(() => {
+    setDraft(formatFps(fps))
+  }, [fps])
+
+  const commit = () => {
+    const value = Number(draft)
+    if (Number.isFinite(value) && value >= 1 && value <= 240) {
+      setVideoFps(value)
+    } else {
+      setDraft(formatFps(fps))
+    }
+  }
+
+  return (
+    <label
+      className="pointer-events-auto inline-flex items-center gap-1"
+      title="Frame rate used for frame stepping and export. Detected from the video; correct it if frames look off."
+    >
+      <input
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            event.currentTarget.blur()
+          }
+          if (event.key === 'Escape') {
+            setDraft(formatFps(fps))
+            event.currentTarget.blur()
+          }
+        }}
+        inputMode="decimal"
+        aria-label="Frame rate"
+        className="w-[54px] rounded border border-white/15 bg-black/45 px-1 py-[1px] text-right font-mono text-[9.5px] text-white/70 transition-colors hover:border-white/25 focus:border-accent/70 focus:text-white focus:outline-none"
+      />
+      <span>fps</span>
+    </label>
+  )
 }
 
 export function VideoStage({
@@ -40,6 +95,7 @@ export function VideoStage({
   const containerRef = useRef<HTMLDivElement>(null)
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 })
   const [mediaError, setMediaError] = useState<string | null>(null)
+  const degraded = useAppMode((state) => state.mode === 'browser')
 
   useLayoutEffect(() => {
     const element = containerRef.current
@@ -72,12 +128,14 @@ export function VideoStage({
 
   return (
     <div className="relative flex min-h-0 flex-1 items-center justify-center p-3 pb-2">
-      <div className="pointer-events-none absolute right-4 top-2 z-20 flex items-center gap-2 text-[9.5px] text-white/25">
+      <div className="absolute right-4 top-2 z-20 flex items-center gap-2 text-[9.5px] text-white/25">
         <span className="timecode">
           {videoInfo.width} × {videoInfo.height}
         </span>
         <span className="h-2.5 w-px bg-white/10" />
-        <span className="timecode">{videoInfo.fps.toFixed(3).replace(/\.?0+$/, '')} fps</span>
+        {degraded ? <FrameRateControl fps={videoInfo.fps} /> : (
+          <span className="timecode">{formatFps(videoInfo.fps)} fps</span>
+        )}
       </div>
 
       <div
@@ -91,7 +149,7 @@ export function VideoStage({
           >
             <video
               ref={videoRef}
-              src={streamUrl(videoInfo.video_id)}
+              src={videoInfo.stream_url}
               className="absolute inset-0 h-full w-full bg-black object-fill"
               preload="auto"
               playsInline
@@ -101,8 +159,9 @@ export function VideoStage({
               onSeeked={onSeeked}
               onEnded={() => onPlaybackState(false)}
               onError={() => {
-                const message =
-                  'The video could not be played. The cached file may be corrupt or use an unsupported codec.'
+                const message = degraded
+                  ? 'The browser could not play this file. MP4 (H.264) and WebM are the safest formats.'
+                  : 'The video could not be played. The cached file may be corrupt or use an unsupported codec.'
                 setMediaError(message)
                 onPlaybackError(message)
               }}
