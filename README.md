@@ -6,7 +6,7 @@ Load a YouTube video, move through video timeilne, draw one or more crop regions
 
 Fully vibe coded. Shared open tool.
 
-(Also contains some other tools, see the associated github pages.)
+(Also contains some other tools. Also image tagging tool. Online version at: https://liuyuer67.github.io/VideoTagger/tagboard/.)
 
 ![Example](./GitImages/Example%20frame%20tagging.png)
 
